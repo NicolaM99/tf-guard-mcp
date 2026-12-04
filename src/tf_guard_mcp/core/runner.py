@@ -142,9 +142,13 @@ def _validate_command_args(args: Sequence[str]) -> tuple[str, ...]:
             msg = f"Mutating flag '{token}' is strictly forbidden."
             raise ForbiddenCommandError(msg)
 
-    if subcommand == "plan" and not any(a == "-lock=false" for a in args[1:]):
-        msg = "Terraform 'plan' invocations must explicitly pass '-lock=false'."
-        raise ForbiddenCommandError(msg)
+    if subcommand == "plan":
+        if not any(a == "-lock=false" for a in args[1:]):
+            msg = "Terraform 'plan' invocations must explicitly pass '-lock=false'."
+            raise ForbiddenCommandError(msg)
+        if not any(a == "-input=false" for a in args[1:]):
+            msg = "Terraform 'plan' invocations must explicitly pass '-input=false'."
+            raise ForbiddenCommandError(msg)
 
     return tuple(args)
 

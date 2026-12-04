@@ -123,6 +123,8 @@ Evaluates planned Terraform resources against deterministic least-privilege and 
 | `TFG-ENC-001` | Encryption | `HIGH` | Unencrypted S3 buckets, EBS volumes, or RDS instances/clusters |
 | `TFG-RES-001` | Resilience | `MEDIUM` | Missing `deletion_protection = true` on AWS RDS or GCP Cloud SQL instances |
 
+> **Scope note (v0.1.0):** The built-in ruleset focuses on IAM `Action`/`Resource` wildcards, network ingress CIDRs, storage public access, encryption at rest, and database deletion protection. Wildcard `Principal: "*"` statements and GCP `allUsers` / `allAuthenticatedUsers` IAM bindings are not yet evaluated.
+
 ---
 
 ### 3. `validate_patch`
@@ -137,6 +139,8 @@ Applies a proposed unified diff to `.tf` / `.tf.json` files inside an isolated t
 | `state_fixture_path` | `str \| null` | `null` | Optional local `.tfstate` fixture copied into the sandbox for planning. |
 
 **Returns:** `ValidationResult` (`valid`, `init_succeeded`, `validate_succeeded`, `plan_succeeded`, `applied_files`, `diagnostics[]`, `drift_report`, `error`).
+
+> **Offline / CI note:** `terraform init -backend=false` in the isolated sandbox still downloads providers or remote registry modules unless `TF_PLUGIN_CACHE_DIR` is configured in the environment.
 
 ---
 
