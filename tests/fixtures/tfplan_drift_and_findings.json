@@ -1,0 +1,191 @@
+{
+  "format_version": "1.2",
+  "terraform_version": "1.9.8",
+  "planned_values": {
+    "root_module": {
+      "resources": [
+        {
+          "address": "aws_db_instance.primary",
+          "type": "aws_db_instance",
+          "name": "primary",
+          "provider_name": "registry.terraform.io/hashicorp/aws",
+          "values": {
+            "identifier": "prod-orders-db",
+            "instance_class": "db.r6g.large",
+            "storage_encrypted": false,
+            "deletion_protection": false,
+            "master_password": "super-secret-db-password-123"
+          },
+          "sensitive_values": {
+            "master_password": true
+          }
+        },
+        {
+          "address": "aws_iam_policy.admin_wildcard",
+          "type": "aws_iam_policy",
+          "name": "admin_wildcard",
+          "provider_name": "registry.terraform.io/hashicorp/aws",
+          "values": {
+            "name": "ci-deployer-admin",
+            "policy": "{\"Version\":\"2012-10-17\",\"Statement\":[{\"Effect\":\"Allow\",\"Action\":[\"s3:*\",\"*\"],\"Resource\":\"*\"}]}"
+          },
+          "sensitive_values": {}
+        },
+        {
+          "address": "aws_security_group.web_ssh",
+          "type": "aws_security_group",
+          "name": "web_ssh",
+          "provider_name": "registry.terraform.io/hashicorp/aws",
+          "values": {
+            "name": "web-and-ssh",
+            "ingress": [
+              {
+                "from_port": 22,
+                "to_port": 22,
+                "protocol": "tcp",
+                "cidr_blocks": ["0.0.0.0/0"]
+              },
+              {
+                "from_port": 443,
+                "to_port": 443,
+                "protocol": "tcp",
+                "cidr_blocks": ["0.0.0.0/0"]
+              }
+            ]
+          },
+          "sensitive_values": {}
+        },
+        {
+          "address": "aws_s3_bucket.public_logs",
+          "type": "aws_s3_bucket",
+          "name": "public_logs",
+          "provider_name": "registry.terraform.io/hashicorp/aws",
+          "values": {
+            "bucket": "acme-public-logs-bucket",
+            "acl": "public-read"
+          },
+          "sensitive_values": {}
+        },
+        {
+          "address": "aws_s3_bucket.secure_data",
+          "type": "aws_s3_bucket",
+          "name": "secure_data",
+          "provider_name": "registry.terraform.io/hashicorp/aws",
+          "values": {
+            "bucket": "acme-secure-data-bucket",
+            "acl": "private"
+          },
+          "sensitive_values": {}
+        },
+        {
+          "address": "aws_s3_bucket_server_side_encryption_configuration.secure_data",
+          "type": "aws_s3_bucket_server_side_encryption_configuration",
+          "name": "secure_data",
+          "provider_name": "registry.terraform.io/hashicorp/aws",
+          "values": {
+            "bucket": "acme-secure-data-bucket"
+          },
+          "sensitive_values": {}
+        }
+      ],
+      "child_modules": []
+    }
+  },
+  "resource_changes": [
+    {
+      "address": "aws_db_instance.primary",
+      "module_address": "",
+      "type": "aws_db_instance",
+      "name": "primary",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["delete", "create"],
+        "before": {
+          "instance_class": "db.r6g.medium",
+          "storage_encrypted": false,
+          "master_password": "old-secret-password"
+        },
+        "after": {
+          "instance_class": "db.r6g.large",
+          "storage_encrypted": false,
+          "master_password": "super-secret-db-password-123"
+        },
+        "before_sensitive": {
+          "master_password": true
+        },
+        "after_sensitive": {
+          "master_password": true
+        }
+      }
+    },
+    {
+      "address": "aws_iam_policy.admin_wildcard",
+      "module_address": "",
+      "type": "aws_iam_policy",
+      "name": "admin_wildcard",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["create"],
+        "before": null,
+        "after": {
+          "name": "ci-deployer-admin"
+        },
+        "before_sensitive": false,
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "aws_security_group.web_ssh",
+      "module_address": "",
+      "type": "aws_security_group",
+      "name": "web_ssh",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["update"],
+        "before": {
+          "description": "Old rule"
+        },
+        "after": {
+          "description": "Updated rule"
+        },
+        "before_sensitive": {},
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "aws_s3_bucket.secure_data",
+      "module_address": "",
+      "type": "aws_s3_bucket",
+      "name": "secure_data",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["no-op"],
+        "before": {
+          "bucket": "acme-secure-data-bucket"
+        },
+        "after": {
+          "bucket": "acme-secure-data-bucket"
+        },
+        "before_sensitive": {},
+        "after_sensitive": {}
+      }
+    },
+    {
+      "address": "aws_ebs_volume.legacy_data",
+      "module_address": "",
+      "type": "aws_ebs_volume",
+      "name": "legacy_data",
+      "provider_name": "registry.terraform.io/hashicorp/aws",
+      "change": {
+        "actions": ["delete"],
+        "before": {
+          "size": 100,
+          "encrypted": false
+        },
+        "after": null,
+        "before_sensitive": {},
+        "after_sensitive": false
+      }
+    }
+  ]
+}
