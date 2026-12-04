@@ -27,10 +27,11 @@ _SEVERITY_RANK: dict[Severity, int] = {
 }
 
 SENSITIVE_ADMIN_PORTS: frozenset[int] = frozenset({22, 3389, 3306, 5432, 6379, 27017, 1433})
-PUBLIC_CIDRS: frozenset[str] = frozenset({"0.0.0.0/0", "::/0"})
+PUBLIC_CIDRS: frozenset[str] = frozenset({"0.0.0.0/0", "::/0", "*", "internet"})
 PUBLIC_S3_ACLS: frozenset[str] = frozenset(
     {"public-read", "public-read-write", "authenticated-read", "website"}
 )
+GCP_PUBLIC_IAM_MEMBERS: frozenset[str] = frozenset({"allUsers", "allAuthenticatedUsers"})
 
 RULE_IAM_WILDCARD_ACTION = PolicyRule(
     rule_id="TFG-IAM-001",
@@ -56,13 +57,28 @@ RULE_IAM_WILDCARD_RESOURCE = PolicyRule(
     remediation="Restrict Resource ARNs to specific target resources or path prefixes.",
 )
 
+RULE_IAM_PUBLIC_PRINCIPAL = PolicyRule(
+    rule_id="TFG-IAM-003",
+    title="IAM policy or binding grants public/anonymous principal access",
+    category=PolicyCategory.IAM,
+    severity=Severity.CRITICAL,
+    description=(
+        "An IAM resource/trust policy grants Effect=Allow to Principal '*' without conditions, "
+        "or a GCP IAM binding grants access to 'allUsers' / 'allAuthenticatedUsers'."
+    ),
+    remediation=(
+        "Scope Principal to explicit account/role ARNs (with Condition guards) and remove "
+        "'allUsers' / 'allAuthenticatedUsers' bindings."
+    ),
+)
+
 RULE_NET_PUBLIC_ADMIN_INGRESS = PolicyRule(
     rule_id="TFG-NET-001",
     title="Public ingress open on administrative or database port",
     category=PolicyCategory.NETWORK,
     severity=Severity.CRITICAL,
     description=(
-        "A firewall or security group permits 0.0.0.0/0 or ::/0 ingress to sensitive "
+        "A firewall or security group permits public internet ingress to sensitive "
         "administrative/database ports or all ports."
     ),
     remediation=(
@@ -111,11 +127,27 @@ RULE_RES_DELETION_PROTECTION = PolicyRule(
 POLICY_RULES: tuple[PolicyRule, ...] = (
     RULE_IAM_WILDCARD_ACTION,
     RULE_IAM_WILDCARD_RESOURCE,
+    RULE_IAM_PUBLIC_PRINCIPAL,
     RULE_NET_PUBLIC_ADMIN_INGRESS,
     RULE_NET_PUBLIC_INGRESS,
     RULE_STG_PUBLIC_BUCKET,
     RULE_ENC_UNENCRYPTED_RESOURCE,
     RULE_RES_DELETION_PROTECTION,
+)
+
+_AWS_IAM_POLICY_TYPES: frozenset[str] = frozenset(
+    {
+        "aws_iam_policy",
+        "aws_iam_role_policy",
+        "aws_iam_user_policy",
+        "aws_iam_group_policy",
+        "aws_iam_role",
+        "aws_s3_bucket_policy",
+        "aws_kms_key",
+        "aws_sns_topic_policy",
+        "aws_sqs_queue_policy",
+        "aws_iam_policy_document",
+    }
 )
 
 
@@ -148,36 +180,70 @@ def _parse_policy_statements(policy_value: JsonValue) -> list[dict[str, JsonValu
     return []
 
 
+def _has_wildcard_principal(principal: JsonValue) -> bool:
+    """Return True if an AWS IAM Principal field grants '*' access."""
+    if principal == "*":
+        return True
+    if isinstance(principal, list):
+        return "*" in principal
+    if isinstance(principal, dict):
+        for val in principal.values():
+            if val == "*" or (isinstance(val, list) and "*" in val):
+                return True
+    return False
+
+
 def _audit_iam_resource(resource: PlannedResourceSnapshot) -> list[SecurityFinding]:
-    """Check IAM policy resources for wildcard actions and wildcard resources."""
+    """Check AWS and GCP IAM resources for wildcards and anonymous/public principals."""
     findings: list[SecurityFinding] = []
-    iam_types = {
-        "aws_iam_policy",
-        "aws_iam_role_policy",
-        "aws_iam_user_policy",
-        "aws_iam_group_policy",
-        "aws_s3_bucket_policy",
-        "aws_kms_key",
-    }
-    if resource.resource_type not in iam_types and resource.resource_type != (
-        "aws_iam_policy_document"
-    ):
+    rtype = resource.resource_type
+    vals = resource.values
+
+    # GCP IAM bindings / members granting allUsers or allAuthenticatedUsers
+    if rtype.startswith("google_") and ("_iam_binding" in rtype or "_iam_member" in rtype):
+        members = _as_str_list(vals.get("members")) + _as_str_list(vals.get("member"))
+        public_members = sorted(set(members) & GCP_PUBLIC_IAM_MEMBERS)
+        if public_members:
+            attr_name = "members" if "members" in vals else "member"
+            findings.append(
+                SecurityFinding(
+                    rule_id=RULE_IAM_PUBLIC_PRINCIPAL.rule_id,
+                    title=RULE_IAM_PUBLIC_PRINCIPAL.title,
+                    category=RULE_IAM_PUBLIC_PRINCIPAL.category,
+                    severity=RULE_IAM_PUBLIC_PRINCIPAL.severity,
+                    resource_address=resource.address,
+                    resource_type=rtype,
+                    attribute_path=attr_name,
+                    evidence=f"Public GCP IAM principal(s) bound: {', '.join(public_members)}",
+                    remediation=RULE_IAM_PUBLIC_PRINCIPAL.remediation,
+                )
+            )
         return findings
 
-    policy_raw = resource.values.get("policy") or resource.values.get("json")
+    if rtype not in _AWS_IAM_POLICY_TYPES:
+        return findings
+
+    policy_raw = vals.get("policy") or vals.get("assume_role_policy") or vals.get("json")
     statements = _parse_policy_statements(policy_raw)
 
-    # Also support aws_iam_policy_document structured `statement` blocks
     if not statements:
-        raw_blocks = resource.values.get("statement")
+        raw_blocks = vals.get("statement")
         if isinstance(raw_blocks, list):
             for block in raw_blocks:
                 if isinstance(block, dict):
+                    principals = block.get("principals")
+                    mapped_principal: JsonValue = None
+                    if isinstance(principals, list):
+                        for p in principals:
+                            if isinstance(p, dict) and "*" in _as_str_list(p.get("identifiers")):
+                                mapped_principal = "*"
                     statements.append(
                         {
                             "Effect": block.get("effect", "Allow"),
                             "Action": block.get("actions", []),
                             "Resource": block.get("resources", []),
+                            "Principal": mapped_principal,
+                            "Condition": block.get("condition"),
                         }
                     )
 
@@ -196,7 +262,7 @@ def _audit_iam_resource(resource: PlannedResourceSnapshot) -> list[SecurityFindi
                     category=RULE_IAM_WILDCARD_ACTION.category,
                     severity=RULE_IAM_WILDCARD_ACTION.severity,
                     resource_address=resource.address,
-                    resource_type=resource.resource_type,
+                    resource_type=rtype,
                     attribute_path=f"policy.Statement[{idx}].Action",
                     evidence=f"Wildcard actions allowed: {', '.join(wildcard_actions)}",
                     remediation=RULE_IAM_WILDCARD_ACTION.remediation,
@@ -212,10 +278,27 @@ def _audit_iam_resource(resource: PlannedResourceSnapshot) -> list[SecurityFindi
                     category=RULE_IAM_WILDCARD_RESOURCE.category,
                     severity=RULE_IAM_WILDCARD_RESOURCE.severity,
                     resource_address=resource.address,
-                    resource_type=resource.resource_type,
+                    resource_type=rtype,
                     attribute_path=f"policy.Statement[{idx}].Resource",
                     evidence="Resource is set to '*'",
                     remediation=RULE_IAM_WILDCARD_RESOURCE.remediation,
+                )
+            )
+
+        condition = stmt.get("Condition")
+        has_condition = bool(condition) and condition != [] and condition != {}
+        if _has_wildcard_principal(stmt.get("Principal")) and not has_condition:
+            findings.append(
+                SecurityFinding(
+                    rule_id=RULE_IAM_PUBLIC_PRINCIPAL.rule_id,
+                    title=RULE_IAM_PUBLIC_PRINCIPAL.title,
+                    category=RULE_IAM_PUBLIC_PRINCIPAL.category,
+                    severity=RULE_IAM_PUBLIC_PRINCIPAL.severity,
+                    resource_address=resource.address,
+                    resource_type=rtype,
+                    attribute_path=f"policy.Statement[{idx}].Principal",
+                    evidence="Principal allows '*' without any Condition block",
+                    remediation=RULE_IAM_PUBLIC_PRINCIPAL.remediation,
                 )
             )
 
@@ -224,7 +307,7 @@ def _audit_iam_resource(resource: PlannedResourceSnapshot) -> list[SecurityFindi
 
 def _port_range_exposes_admin(from_port: JsonValue, to_port: JsonValue, protocol: str) -> bool:
     """Return True if a port range exposes all traffic or any sensitive admin/DB port."""
-    if protocol in ("-1", "all"):
+    if protocol.lower() in ("-1", "all", "*"):
         return True
     if not isinstance(from_port, int) or not isinstance(to_port, int):
         return False
@@ -232,6 +315,22 @@ def _port_range_exposes_admin(from_port: JsonValue, to_port: JsonValue, protocol
         return True
     low, high = min(from_port, to_port), max(from_port, to_port)
     return any(low <= port <= high for port in SENSITIVE_ADMIN_PORTS)
+
+
+def _port_spec_exposes_admin(port_spec: str) -> bool:
+    """Parse a GCP/Azure port string ('22', '80-443', '*') and check against admin ports."""
+    cleaned = port_spec.strip()
+    if cleaned in ("*", "0-65535"):
+        return True
+    if "-" in cleaned:
+        parts = cleaned.split("-", 1)
+        if parts[0].isdigit() and parts[1].isdigit():
+            low, high = int(parts[0]), int(parts[1])
+            return any(low <= port <= high for port in SENSITIVE_ADMIN_PORTS)
+        return False
+    if cleaned.isdigit():
+        return int(cleaned) in SENSITIVE_ADMIN_PORTS
+    return False
 
 
 def _check_ingress_rule(
@@ -244,22 +343,18 @@ def _check_ingress_rule(
     attr_path: str,
 ) -> list[SecurityFinding]:
     """Emit network exposure findings for a single ingress rule."""
-    public_hits = [c for c in cidrs if c in PUBLIC_CIDRS]
+    public_hits = [c for c in cidrs if c.lower() in PUBLIC_CIDRS]
     if not public_hits:
         return []
 
-    if _port_range_exposes_admin(from_port, to_port, protocol):
-        rule = RULE_NET_PUBLIC_ADMIN_INGRESS
-        evidence = (
-            f"Public CIDRs {public_hits} allowed on ports {from_port}-{to_port} "
-            f"(protocol={protocol})"
-        )
-    else:
-        rule = RULE_NET_PUBLIC_INGRESS
-        evidence = (
-            f"Public CIDRs {public_hits} allowed on ports {from_port}-{to_port} "
-            f"(protocol={protocol})"
-        )
+    rule = (
+        RULE_NET_PUBLIC_ADMIN_INGRESS
+        if _port_range_exposes_admin(from_port, to_port, protocol)
+        else RULE_NET_PUBLIC_INGRESS
+    )
+    evidence = (
+        f"Public CIDRs {public_hits} allowed on ports {from_port}-{to_port} (protocol={protocol})"
+    )
 
     return [
         SecurityFinding(
@@ -277,7 +372,7 @@ def _check_ingress_rule(
 
 
 def _audit_network_resource(resource: PlannedResourceSnapshot) -> list[SecurityFinding]:
-    """Audit AWS, GCP, and Azure network security resources for 0.0.0.0/0 exposure."""
+    """Audit AWS, GCP, and Azure network security resources for public exposure."""
     findings: list[SecurityFinding] = []
     rtype = resource.resource_type
     vals = resource.values
@@ -326,20 +421,70 @@ def _audit_network_resource(resource: PlannedResourceSnapshot) -> list[SecurityF
 
     elif rtype == "google_compute_firewall":
         direction = str(vals.get("direction", "INGRESS")).upper()
-        if direction == "INGRESS":
-            source_ranges = _as_str_list(vals.get("source_ranges"))
-            if any(c in PUBLIC_CIDRS for c in source_ranges):
+        source_ranges = _as_str_list(vals.get("source_ranges"))
+        public_hits = [c for c in source_ranges if c.lower() in PUBLIC_CIDRS]
+        if direction == "INGRESS" and public_hits:
+            allow_blocks = vals.get("allow")
+            exposes_admin = False
+            if not isinstance(allow_blocks, list) or not allow_blocks:
+                exposes_admin = True
+            else:
+                for blk in allow_blocks:
+                    if not isinstance(blk, dict):
+                        continue
+                    proto = str(blk.get("protocol", "all")).lower()
+                    ports = _as_str_list(blk.get("ports"))
+                    if (
+                        proto == "all"
+                        or not ports
+                        or any(_port_spec_exposes_admin(p) for p in ports)
+                    ):
+                        exposes_admin = True
+                        break
+
+            rule = RULE_NET_PUBLIC_ADMIN_INGRESS if exposes_admin else RULE_NET_PUBLIC_INGRESS
+            findings.append(
+                SecurityFinding(
+                    rule_id=rule.rule_id,
+                    title=rule.title,
+                    category=rule.category,
+                    severity=rule.severity,
+                    resource_address=resource.address,
+                    resource_type=rtype,
+                    attribute_path="source_ranges",
+                    evidence=f"Public source_ranges configured: {public_hits}",
+                    remediation=rule.remediation,
+                )
+            )
+
+    elif rtype == "azurerm_network_security_rule":
+        direction = str(vals.get("direction", "")).lower()
+        access = str(vals.get("access", "")).lower()
+        if direction == "inbound" and access == "allow":
+            sources = _as_str_list(vals.get("source_address_prefix")) + _as_str_list(
+                vals.get("source_address_prefixes")
+            )
+            public_hits = [s for s in sources if s.lower() in PUBLIC_CIDRS]
+            if public_hits:
+                ports = _as_str_list(vals.get("destination_port_range")) + _as_str_list(
+                    vals.get("destination_port_ranges")
+                )
+                proto = str(vals.get("protocol", "*"))
+                exposes_admin = (
+                    proto == "*" or not ports or any(_port_spec_exposes_admin(p) for p in ports)
+                )
+                rule = RULE_NET_PUBLIC_ADMIN_INGRESS if exposes_admin else RULE_NET_PUBLIC_INGRESS
                 findings.append(
                     SecurityFinding(
-                        rule_id=RULE_NET_PUBLIC_ADMIN_INGRESS.rule_id,
-                        title=RULE_NET_PUBLIC_ADMIN_INGRESS.title,
-                        category=RULE_NET_PUBLIC_ADMIN_INGRESS.category,
-                        severity=RULE_NET_PUBLIC_ADMIN_INGRESS.severity,
+                        rule_id=rule.rule_id,
+                        title=rule.title,
+                        category=rule.category,
+                        severity=rule.severity,
                         resource_address=resource.address,
                         resource_type=rtype,
-                        attribute_path="source_ranges",
-                        evidence=f"Public source_ranges configured: {source_ranges}",
-                        remediation=RULE_NET_PUBLIC_ADMIN_INGRESS.remediation,
+                        attribute_path="source_address_prefix",
+                        evidence=f"Public Azure NSG inbound source {public_hits} on ports {ports}",
+                        remediation=rule.remediation,
                     )
                 )
 
@@ -373,31 +518,36 @@ def _audit_storage_and_encryption(
             )
 
     if rtype == "aws_s3_bucket_public_access_block":
-        for flag in (
+        public_flags = (
             "block_public_acls",
             "block_public_policy",
             "ignore_public_acls",
             "restrict_public_buckets",
-        ):
-            if vals.get(flag) is False:
-                findings.append(
-                    SecurityFinding(
-                        rule_id=RULE_STG_PUBLIC_BUCKET.rule_id,
-                        title=RULE_STG_PUBLIC_BUCKET.title,
-                        category=RULE_STG_PUBLIC_BUCKET.category,
-                        severity=RULE_STG_PUBLIC_BUCKET.severity,
-                        resource_address=resource.address,
-                        resource_type=rtype,
-                        attribute_path=flag,
-                        evidence=f"{flag} is explicitly set to false",
-                        remediation=RULE_STG_PUBLIC_BUCKET.remediation,
-                    )
-                )
+        )
+        findings.extend(
+            SecurityFinding(
+                rule_id=RULE_STG_PUBLIC_BUCKET.rule_id,
+                title=RULE_STG_PUBLIC_BUCKET.title,
+                category=RULE_STG_PUBLIC_BUCKET.category,
+                severity=RULE_STG_PUBLIC_BUCKET.severity,
+                resource_address=resource.address,
+                resource_type=rtype,
+                attribute_path=flag,
+                evidence=f"{flag} is explicitly set to false",
+                remediation=RULE_STG_PUBLIC_BUCKET.remediation,
+            )
+            for flag in public_flags
+            if vals.get(flag) is False
+        )
 
     if rtype == "aws_s3_bucket":
         sse = vals.get("server_side_encryption_configuration")
-        bucket_name = vals.get("bucket")
-        has_external_sse = isinstance(bucket_name, str) and bucket_name in encrypted_bucket_refs
+        candidates = {
+            v
+            for v in (vals.get("bucket"), vals.get("id"), resource.address, resource.name)
+            if isinstance(v, str) and v
+        }
+        has_external_sse = bool(candidates & encrypted_bucket_refs)
         if not sse and not has_external_sse:
             findings.append(
                 SecurityFinding(
@@ -504,6 +654,7 @@ def audit_planned_resources(
             bucket_ref = res.values.get("bucket")
             if isinstance(bucket_ref, str) and bucket_ref:
                 encrypted_bucket_refs.add(bucket_ref)
+            encrypted_bucket_refs.add(res.name)
 
     all_findings: list[SecurityFinding] = []
     for res in resources:

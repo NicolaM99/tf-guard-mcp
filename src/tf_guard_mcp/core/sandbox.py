@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import shutil
@@ -38,7 +39,7 @@ class PatchApplicationError(Exception):
     """Raised when a unified diff is malformed, targets forbidden files, or fails to apply."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _DiffHunk:
     old_start: int
     old_count: int
@@ -47,7 +48,7 @@ class _DiffHunk:
     lines: tuple[str, ...]
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _FilePatch:
     old_path: str
     new_path: str
@@ -85,8 +86,8 @@ class _RawValidateOutput(BaseModel):
 
 
 def _strip_diff_prefix(raw_path: str) -> str:
-    """Normalize git-style ``a/`` or ``b/`` diff path prefixes."""
-    cleaned = raw_path.strip().split("\t", 1)[0].strip()
+    """Normalize git-style ``a/`` or ``b/`` diff path prefixes and quoted filenames."""
+    cleaned = raw_path.strip().split("\t", 1)[0].strip().strip('"')
     if cleaned in ("/dev/null", "dev/null"):
         return "/dev/null"
     if cleaned.startswith(("a/", "b/")):
@@ -96,13 +97,13 @@ def _strip_diff_prefix(raw_path: str) -> str:
 
 def _validate_patch_target(rel_path: str) -> Path:
     """Ensure a unified diff target stays inside the sandbox and only modifies .tf files."""
-    if "\x00" in rel_path or rel_path.startswith(("/", "\\")):
+    if "\x00" in rel_path or ":" in rel_path or rel_path.startswith(("/", "\\")):
         msg = f"Patch target '{rel_path}' must be a relative path inside the working directory."
         raise PatchApplicationError(msg)
 
     candidate = Path(rel_path)
-    if ".." in candidate.parts:
-        msg = f"Path traversal detected in patch target '{rel_path}'."
+    if candidate.is_absolute() or bool(candidate.drive) or ".." in candidate.parts:
+        msg = f"Path traversal or drive prefix detected in patch target '{rel_path}'."
         raise PatchApplicationError(msg)
 
     lowered = rel_path.lower()
@@ -117,7 +118,7 @@ def _validate_patch_target(rel_path: str) -> Path:
 
 
 def parse_unified_diff(unified_diff: str) -> tuple[_FilePatch, ...]:
-    """Deterministically parse a standard unified diff into file patches and hunks."""
+    """Deterministically parse a standard unified diff into file patches and validated hunks."""
     lines = unified_diff.splitlines()
     patches: list[_FilePatch] = []
     idx = 0
@@ -143,9 +144,10 @@ def parse_unified_diff(unified_diff: str) -> tuple[_FilePatch, ...]:
                 idx += 1
                 continue
 
+            header_line_no = idx + 1
             match = _HUNK_HEADER_RE.match(lines[idx])
             if match is None:
-                msg = f"Invalid unified diff hunk header at line {idx + 1}: '{lines[idx]}'."
+                msg = f"Invalid unified diff hunk header at line {header_line_no}: '{lines[idx]}'."
                 raise PatchApplicationError(msg)
 
             old_start = int(match.group(1))
@@ -155,6 +157,9 @@ def parse_unified_diff(unified_diff: str) -> tuple[_FilePatch, ...]:
             idx += 1
 
             hunk_lines: list[str] = []
+            seen_old = 0
+            seen_new = 0
+
             while idx < total:
                 cur = lines[idx]
                 if cur.startswith(("@@ ", "--- ", "diff --git ")):
@@ -162,14 +167,35 @@ def parse_unified_diff(unified_diff: str) -> tuple[_FilePatch, ...]:
                 if cur.startswith("\\ No newline at end of file"):
                     idx += 1
                     continue
-                if cur.startswith((" ", "+", "-")):
+                if cur.startswith(" "):
                     hunk_lines.append(cur)
-                elif cur == "":
+                    seen_old += 1
+                    seen_new += 1
+                elif cur.startswith("-"):
+                    hunk_lines.append(cur)
+                    seen_old += 1
+                elif cur.startswith("+"):
+                    hunk_lines.append(cur)
+                    seen_new += 1
+                elif cur == "" and (seen_old < old_count or seen_new < new_count):
+                    # Tolerate editors that strip trailing space on blank context lines
                     hunk_lines.append(" ")
+                    seen_old += 1
+                    seen_new += 1
+                elif cur == "":
+                    idx += 1
+                    break
                 else:
                     msg = f"Unexpected line inside hunk at line {idx + 1}: '{cur}'."
                     raise PatchApplicationError(msg)
                 idx += 1
+
+            if seen_old != old_count or seen_new != new_count:
+                msg = (
+                    f"Hunk line count mismatch at line {header_line_no} for '{new_path}': "
+                    f"header declared -{old_count}/+{new_count}, got -{seen_old}/+{seen_new}."
+                )
+                raise PatchApplicationError(msg)
 
             hunks.append(
                 _DiffHunk(
@@ -195,7 +221,7 @@ def parse_unified_diff(unified_diff: str) -> tuple[_FilePatch, ...]:
 
 
 def apply_unified_diff(sandbox_dir: Path, unified_diff: str) -> tuple[str, ...]:
-    """Apply a unified diff strictly to ``.tf`` files inside ``sandbox_dir``."""
+    """Apply a unified diff strictly to non-symlink ``.tf`` files inside ``sandbox_dir``."""
     file_patches = parse_unified_diff(unified_diff)
     applied_files: list[str] = []
     sandbox_root = sandbox_dir.resolve()
@@ -206,7 +232,12 @@ def apply_unified_diff(sandbox_dir: Path, unified_diff: str) -> tuple[str, ...]:
             raise PatchApplicationError(msg)
 
         rel_target = _validate_patch_target(patch.new_path)
-        target_path = (sandbox_root / rel_target).resolve()
+        raw_target = sandbox_root / rel_target
+        if raw_target.is_symlink():
+            msg = f"Refusing to patch symlink target '{rel_target}'."
+            raise PatchApplicationError(msg)
+
+        target_path = raw_target.resolve()
         if not target_path.is_relative_to(sandbox_root):
             msg = f"Resolved patch target '{rel_target}' escapes sandbox directory."
             raise PatchApplicationError(msg)
@@ -261,21 +292,40 @@ def apply_unified_diff(sandbox_dir: Path, unified_diff: str) -> tuple[str, ...]:
         target_path.parent.mkdir(parents=True, exist_ok=True)
         final_text = "\n".join(result_lines) + ("\n" if result_lines else "")
         target_path.write_text(final_text, encoding="utf-8")
-        applied_files.append(rel_target.as_posix())
+        posix_path = rel_target.as_posix()
+        if posix_path not in applied_files:
+            applied_files.append(posix_path)
 
     return tuple(applied_files)
 
 
 def _copy_terraform_sources(source_dir: Path, dest_dir: Path) -> None:
-    """Copy Terraform source files into the sandbox, excluding .terraform and state files."""
-    for item in source_dir.rglob("*"):
-        if ".terraform" in item.parts:
+    """Copy real Terraform source files into the sandbox, skipping symlinks and .terraform."""
+    resolved_source = source_dir.resolve()
+    for item in resolved_source.rglob("*"):
+        if ".terraform" in item.parts or item.is_symlink():
             continue
         if item.is_file() and item.name.lower().endswith(COPYABLE_SUFFIXES):
-            rel = item.relative_to(source_dir)
+            rel = item.relative_to(resolved_source)
+            if any((resolved_source / p).is_symlink() for p in rel.parents if p != Path()):
+                continue
             target = dest_dir / rel
             target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(item, target)
+            shutil.copy2(item, target, follow_symlinks=False)
+
+
+def _prepare_sandbox_sync(
+    source_dir: Path,
+    sandbox_dir: Path,
+    unified_diff: str,
+    state_src: Path | None,
+) -> tuple[str, ...]:
+    """Perform synchronous file copy and unified diff application off the event loop."""
+    _copy_terraform_sources(source_dir, sandbox_dir)
+    applied_files = apply_unified_diff(sandbox_dir, unified_diff)
+    if state_src is not None:
+        shutil.copy2(state_src, sandbox_dir / "terraform.tfstate", follow_symlinks=False)
+    return applied_files
 
 
 def _parse_validate_diagnostics(raw_stdout: str) -> tuple[bool, tuple[TerraformDiagnostic, ...]]:
@@ -339,10 +389,15 @@ async def validate_patch_in_sandbox(
 
     with tempfile.TemporaryDirectory(prefix="tf-guard-sandbox-") as tmp_dir:
         sandbox_dir = Path(tmp_dir)
-        _copy_terraform_sources(source_dir, sandbox_dir)
 
         try:
-            applied_files = apply_unified_diff(sandbox_dir, proposal.unified_diff)
+            applied_files = await asyncio.to_thread(
+                _prepare_sandbox_sync,
+                source_dir,
+                sandbox_dir,
+                proposal.unified_diff,
+                state_src,
+            )
         except PatchApplicationError as exc:
             return ValidationResult(
                 valid=False,
@@ -355,9 +410,6 @@ async def validate_patch_in_sandbox(
                 ),
                 error=str(exc),
             )
-
-        if state_src is not None:
-            shutil.copy2(state_src, sandbox_dir / "terraform.tfstate")
 
         try:
             init_res = await runner.run(

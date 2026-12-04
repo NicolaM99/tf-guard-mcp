@@ -82,18 +82,22 @@ async def test_runner_handles_missing_binary(tmp_path: Path) -> None:
 async def test_runner_enforces_timeout(tmp_path: Path) -> None:
     runner = TerraformRunner(Settings(workspace_root=tmp_path, command_timeout_seconds=0.05))
 
+    class _HangingReader:
+        async def read(self, _n: int = -1) -> bytes:
+            await asyncio.sleep(5.0)
+            return b""
+
     class _SlowProcess:
         returncode: int | None = None
         killed = False
-
-        async def communicate(self) -> tuple[bytes, bytes]:
-            await asyncio.sleep(5.0)
-            return b"", b""
+        stdout = _HangingReader()
+        stderr = _HangingReader()
 
         def kill(self) -> None:
             self.killed = True
 
         async def wait(self) -> int:
+            await asyncio.sleep(5.0)
             return -9
 
     slow_proc = _SlowProcess()

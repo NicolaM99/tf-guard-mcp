@@ -17,6 +17,8 @@ from tf_guard_mcp.models.drift import (
     Severity,
 )
 
+KNOWN_AFTER_APPLY = "(known after apply)"
+
 SENSITIVE_KEY_MARKERS: tuple[str, ...] = (
     "password",
     "secret",
@@ -70,6 +72,7 @@ class _RawChange(BaseModel):
     actions: list[str] = Field(default_factory=list)
     before: dict[str, JsonValue] | None = None
     after: dict[str, JsonValue] | None = None
+    after_unknown: JsonValue = None
     before_sensitive: JsonValue = None
     after_sensitive: JsonValue = None
 
@@ -156,11 +159,16 @@ def redact_sensitive(
 ) -> tuple[JsonValue, bool]:
     """Recursively mask sensitive values according to Terraform's sensitivity map.
 
-    Returns a tuple of ``(sanitized_value, was_redacted)``.
+    Terraform's explicit ``sensitive_mask is True`` masks any non-null value.
+    Key-name heuristics apply to string values so numeric/boolean configuration
+    parameters (e.g. ``token_ttl = 3600``) are not falsely masked.
     """
-    if sensitive_mask is True or (key_hint and _is_sensitive_key(key_hint) and value is not None):
+    if sensitive_mask is True:
         if value is None:
             return None, False
+        return REDACTED_SENSITIVE, True
+
+    if isinstance(value, str) and key_hint and _is_sensitive_key(key_hint):
         return REDACTED_SENSITIVE, True
 
     if isinstance(value, dict):
@@ -222,6 +230,7 @@ def _diff_dicts(
     after: dict[str, JsonValue] | None,
     before_sensitive: JsonValue,
     after_sensitive: JsonValue,
+    after_unknown: JsonValue = None,
     prefix: str = "",
 ) -> tuple[list[AttributeDiff], bool]:
     """Compute sorted leaf-level attribute diffs with deterministic redaction."""
@@ -229,15 +238,17 @@ def _diff_dicts(
     after_map = after or {}
     b_sens_map = before_sensitive if isinstance(before_sensitive, dict) else {}
     a_sens_map = after_sensitive if isinstance(after_sensitive, dict) else {}
+    a_unk_map = after_unknown if isinstance(after_unknown, dict) else {}
 
     diffs: list[AttributeDiff] = []
     has_sensitive = False
-    all_keys = sorted(set(before_map.keys()) | set(after_map.keys()))
+    all_keys = sorted(set(before_map.keys()) | set(after_map.keys()) | set(a_unk_map.keys()))
 
     for key in all_keys:
         path = f"{prefix}.{key}" if prefix else key
         raw_b = before_map.get(key)
-        raw_a = after_map.get(key)
+        unk_a = True if after_unknown is True else a_unk_map.get(key)
+        raw_a: JsonValue = KNOWN_AFTER_APPLY if unk_a is True else after_map.get(key)
         sens_b = True if before_sensitive is True else b_sens_map.get(key)
         sens_a = True if after_sensitive is True else a_sens_map.get(key)
 
@@ -247,13 +258,28 @@ def _diff_dicts(
             and sens_b is not True
             and sens_a is not True
         ):
-            nested_diffs, nested_sens = _diff_dicts(raw_b, raw_a, sens_b, sens_a, prefix=path)
+            nested_diffs, nested_sens = _diff_dicts(
+                raw_b,
+                raw_a,
+                sens_b,
+                sens_a,
+                unk_a,
+                prefix=path,
+            )
             diffs.extend(nested_diffs)
             has_sensitive = has_sensitive or nested_sens
             continue
 
         clean_b, red_b = redact_sensitive(raw_b, sens_b, key_hint=key)
-        clean_a, red_a = redact_sensitive(raw_a, sens_a, key_hint=key)
+        if unk_a is True and (sens_a is True or _is_sensitive_key(key)):
+            clean_a: JsonValue = REDACTED_SENSITIVE
+            red_a = True
+        elif unk_a is True:
+            clean_a = KNOWN_AFTER_APPLY
+            red_a = False
+        else:
+            clean_a, red_a = redact_sensitive(raw_a, sens_a, key_hint=key)
+
         attr_sensitive = red_b or red_a
         has_sensitive = has_sensitive or attr_sensitive
 
@@ -321,6 +347,7 @@ def parse_drift_report(
             item.change.after,
             item.change.before_sensitive,
             item.change.after_sensitive,
+            item.change.after_unknown,
         )
         severity = _compute_severity(action, item.type)
 
@@ -397,20 +424,21 @@ def _collect_module_resources(module: _RawModule) -> list[PlannedResourceSnapsho
 def extract_planned_resources(raw_json: str) -> tuple[PlannedResourceSnapshot, ...]:
     """Extract all planned or current resources with sensitive values redacted.
 
-    Prefers ``planned_values`` / ``values`` and merges ``resource_changes[].change.after``
-    for any resource not yet present so static auditing covers both plan and state JSON.
+    Prefers ``planned_values`` over ``values``, merges ``resource_changes[].change.after``
+    for newly planned resources, and explicitly evicts resources scheduled for deletion.
     """
     doc = _parse_document(raw_json)
     by_address: dict[str, PlannedResourceSnapshot] = {}
 
-    for container in (doc.planned_values, doc.values):
-        if container is not None and container.root_module is not None:
-            for snap in _collect_module_resources(container.root_module):
-                by_address[snap.address] = snap
+    primary_container = doc.planned_values if doc.planned_values is not None else doc.values
+    if primary_container is not None and primary_container.root_module is not None:
+        for snap in _collect_module_resources(primary_container.root_module):
+            by_address[snap.address] = snap
 
     for item in doc.resource_changes:
         action = normalize_actions(item.change.actions)
         if action == ChangeAction.DELETE:
+            by_address.pop(item.address, None)
             continue
         if item.change.after is not None and item.address not in by_address:
             clean_after, _ = redact_sensitive(item.change.after, item.change.after_sensitive)

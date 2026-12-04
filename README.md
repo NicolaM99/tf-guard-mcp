@@ -117,13 +117,12 @@ Evaluates planned Terraform resources against deterministic least-privilege and 
 | :--- | :--- | :--- | :--- |
 | `TFG-IAM-001` | IAM | `CRITICAL` | Wildcard IAM action (`*` or `service:*`) with `Effect = Allow` |
 | `TFG-IAM-002` | IAM | `HIGH` | Wildcard IAM resource (`*`) with `Effect = Allow` |
-| `TFG-NET-001` | Network | `CRITICAL` | `0.0.0.0/0` or `::/0` ingress on admin/DB ports (22, 3389, 5432, 3306, 6379, 27017, 1433) or all ports |
-| `TFG-NET-002` | Network | `MEDIUM` | Public internet ingress (`0.0.0.0/0` or `::/0`) on non-admin ports |
+| `TFG-IAM-003` | IAM | `CRITICAL` | Unconditioned `Principal: "*"` on AWS policies or GCP `allUsers` / `allAuthenticatedUsers` bindings |
+| `TFG-NET-001` | Network | `CRITICAL` | Public ingress (`0.0.0.0/0`, `::/0`, `*`, `Internet`) on admin/DB ports (22, 3389, 5432, 3306, 6379, 27017, 1433) or all ports across AWS/GCP/Azure |
+| `TFG-NET-002` | Network | `MEDIUM` | Public internet ingress (`0.0.0.0/0`, `::/0`, `*`) on non-admin ports across AWS/GCP/Azure |
 | `TFG-STG-001` | Storage | `HIGH` | Public S3 ACLs, disabled S3 Public Access Block flags, or Azure public blob access |
 | `TFG-ENC-001` | Encryption | `HIGH` | Unencrypted S3 buckets, EBS volumes, or RDS instances/clusters |
 | `TFG-RES-001` | Resilience | `MEDIUM` | Missing `deletion_protection = true` on AWS RDS or GCP Cloud SQL instances |
-
-> **Scope note (v0.1.0):** The built-in ruleset focuses on IAM `Action`/`Resource` wildcards, network ingress CIDRs, storage public access, encryption at rest, and database deletion protection. Wildcard `Principal: "*"` statements and GCP `allUsers` / `allAuthenticatedUsers` IAM bindings are not yet evaluated.
 
 ---
 

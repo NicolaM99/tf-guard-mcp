@@ -7,6 +7,7 @@ from tf_guard_mcp.core.parser import PlanParseError, parse_drift_report
 from tf_guard_mcp.core.runner import (
     TerraformRunner,
     TerraformRunnerError,
+    read_bounded_file,
     resolve_safe_path,
 )
 from tf_guard_mcp.models.drift import DriftReport, DriftSummary
@@ -36,9 +37,10 @@ async def scan_drift(
 ) -> DriftReport:
     """Inspect Terraform infrastructure drift deterministically without mutating state.
 
-    When ``plan_json_path`` is provided, parses that pre-generated ``terraform show -json``
-    file directly (validated against the configured workspace root). Otherwise executes
-    ``terraform plan -detailed-exitcode -lock=false`` followed by ``terraform show -json``.
+    When ``plan_json_path`` is provided, reads that pre-generated ``terraform show -json``
+    file off the event loop (enforcing workspace containment and ``max_output_bytes``).
+    Otherwise executes ``terraform plan -detailed-exitcode -lock=false -input=false``
+    followed by ``terraform show -json``.
     """
     active_runner = runner or TerraformRunner()
     workspace_root = active_runner.settings.workspace_root
@@ -52,7 +54,10 @@ async def scan_drift(
                 must_exist=True,
                 expect_dir=False,
             )
-            raw_json = resolved_plan.read_text(encoding="utf-8")
+            raw_json = await read_bounded_file(
+                resolved_plan,
+                active_runner.settings.max_output_bytes,
+            )
         else:
             raw_json = await active_runner.plan_json(resolved_dir)
 
