@@ -24,6 +24,12 @@ from tf_guard_mcp.core.runner import (
     TerraformTimeoutError,
     resolve_safe_path,
 )
+from tf_guard_mcp.core.sandbox import (
+    PatchApplicationError,
+    apply_unified_diff,
+    parse_unified_diff,
+    validate_patch_in_sandbox,
+)
 
 __all__ = [
     "ALLOWED_SUBCOMMANDS",
@@ -31,6 +37,7 @@ __all__ = [
     "POLICY_RULES",
     "CommandResult",
     "ForbiddenCommandError",
+    "PatchApplicationError",
     "PathTraversalError",
     "PlanParseError",
     "PlannedResourceSnapshot",
@@ -39,10 +46,13 @@ __all__ = [
     "TerraformRunner",
     "TerraformRunnerError",
     "TerraformTimeoutError",
+    "apply_unified_diff",
     "audit_planned_resources",
     "extract_planned_resources",
     "normalize_actions",
     "parse_drift_report",
+    "parse_unified_diff",
     "redact_sensitive",
     "resolve_safe_path",
+    "validate_patch_in_sandbox",
 ]
