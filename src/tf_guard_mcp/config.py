@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import sys
 from pathlib import Path
-from typing import Literal
+from typing import Literal, TextIO, cast
 
 import structlog
 from pydantic import Field, field_validator
@@ -59,6 +59,16 @@ class Settings(BaseSettings):
         return value.expanduser().resolve()
 
 
+class _DynamicStderr:
+    """Proxy stream that always delegates to the current ``sys.stderr``."""
+
+    def write(self, data: str) -> int:
+        return sys.stderr.write(data)
+
+    def flush(self) -> None:
+        sys.stderr.flush()
+
+
 def configure_logging(log_level: str = "INFO") -> None:
     """Configure structlog to emit JSON logs exclusively to ``sys.stderr``.
 
@@ -67,10 +77,11 @@ def configure_logging(log_level: str = "INFO") -> None:
     to ``sys.stderr``.
     """
     numeric_level = getattr(logging, log_level.upper(), logging.INFO)
+    stderr_stream = _DynamicStderr()
 
     logging.basicConfig(
         format="%(message)s",
-        stream=sys.stderr,
+        stream=stderr_stream,
         level=numeric_level,
         force=True,
     )
@@ -86,7 +97,7 @@ def configure_logging(log_level: str = "INFO") -> None:
         ],
         wrapper_class=structlog.make_filtering_bound_logger(numeric_level),
         context_class=dict,
-        logger_factory=structlog.PrintLoggerFactory(file=sys.stderr),
+        logger_factory=structlog.PrintLoggerFactory(file=cast("TextIO", stderr_stream)),
         cache_logger_on_first_use=False,
     )
 
