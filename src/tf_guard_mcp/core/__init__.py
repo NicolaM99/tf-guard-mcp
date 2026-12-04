@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from tf_guard_mcp.core.auditor import POLICY_RULES, audit_planned_resources
 from tf_guard_mcp.core.parser import (
     PlannedResourceSnapshot,
     PlanParseError,
@@ -27,6 +28,7 @@ from tf_guard_mcp.core.runner import (
 __all__ = [
     "ALLOWED_SUBCOMMANDS",
     "FORBIDDEN_SUBCOMMANDS",
+    "POLICY_RULES",
     "CommandResult",
     "ForbiddenCommandError",
     "PathTraversalError",
@@ -37,6 +39,7 @@ __all__ = [
     "TerraformRunner",
     "TerraformRunnerError",
     "TerraformTimeoutError",
+    "audit_planned_resources",
     "extract_planned_resources",
     "normalize_actions",
     "parse_drift_report",
