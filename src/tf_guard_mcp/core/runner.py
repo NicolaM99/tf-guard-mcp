@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import os
 import time
+import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -31,8 +32,24 @@ FORBIDDEN_SUBCOMMANDS: frozenset[str] = frozenset(
         "push",
         "refresh",
         "console",
+        "workspace",
+        "login",
+        "logout",
     }
 )
+FORBIDDEN_FLAGS: frozenset[str] = frozenset(
+    {
+        "-destroy",
+        "-auto-approve",
+        "-lock=true",
+        "-migrate-state",
+        "-force-copy",
+        "-reconfigure",
+        "-upgrade",
+    }
+)
+
+_READ_CHUNK_SIZE = 65_536
 
 
 class TerraformRunnerError(Exception):
@@ -74,6 +91,10 @@ class CommandResult(BaseModel):
     stdout: str
     stderr: str
     duration_seconds: float = Field(ge=0.0)
+    truncated: bool = Field(
+        default=False,
+        description="True when stdout or stderr exceeded max_output_bytes and was capped.",
+    )
 
 
 def resolve_safe_path(
@@ -111,6 +132,35 @@ def resolve_safe_path(
     return candidate
 
 
+def _resolve_cwd_sync(
+    working_dir: str | Path,
+    workspace_root: Path,
+    *,
+    allow_external_dir: bool,
+) -> Path:
+    """Resolve and validate the execution working directory synchronously."""
+    if allow_external_dir:
+        cwd = Path(working_dir).resolve()
+        if not cwd.is_dir():
+            msg = f"Sandbox directory does not exist: '{cwd}'."
+            raise TerraformRunnerError(msg)
+        return cwd
+    return resolve_safe_path(working_dir, workspace_root)
+
+
+async def read_bounded_file(path: Path, max_bytes: int) -> str:
+    """Read a UTF-8 file off the event loop while enforcing ``max_bytes``."""
+
+    def _read_sync() -> str:
+        size = path.stat().st_size
+        if size > max_bytes:
+            msg = f"File '{path.name}' is {size} bytes, exceeding max_output_bytes ({max_bytes})."
+            raise TerraformRunnerError(msg)
+        return path.read_text(encoding="utf-8")
+
+    return await asyncio.to_thread(_read_sync)
+
+
 def _build_sanitized_env() -> dict[str, str]:
     """Return a sanitized environment preventing CLI arg injection and interactive prompts."""
     sanitized = {
@@ -120,6 +170,24 @@ def _build_sanitized_env() -> dict[str, str]:
     sanitized["TF_INPUT"] = "0"
     sanitized["CHECKPOINT_DISABLE"] = "1"
     return sanitized
+
+
+def _validate_safe_basename(filename: str, *, context: str) -> None:
+    """Ensure a plan filename is a plain local basename with no path separators or drives."""
+    candidate = Path(filename)
+    if (
+        not filename
+        or "\x00" in filename
+        or "/" in filename
+        or "\\" in filename
+        or ":" in filename
+        or filename in {".", ".."}
+        or candidate.is_absolute()
+        or bool(candidate.drive)
+        or len(candidate.parts) != 1
+    ):
+        msg = f"Unsafe {context} '{filename}': must be a plain filename inside working_dir."
+        raise ForbiddenCommandError(msg)
 
 
 def _validate_command_args(args: Sequence[str]) -> tuple[str, ...]:
@@ -136,21 +204,68 @@ def _validate_command_args(args: Sequence[str]) -> tuple[str, ...]:
         )
         raise ForbiddenCommandError(msg)
 
-    for token in args[1:]:
+    tail = tuple(args[1:])
+    for token in tail:
         lowered = token.strip().lower()
-        if lowered in {"-destroy", "-auto-approve", "-lock=true"}:
+        if lowered in FORBIDDEN_FLAGS or any(
+            lowered.startswith(f"{flag}=") for flag in FORBIDDEN_FLAGS
+        ):
             msg = f"Mutating flag '{token}' is strictly forbidden."
+            raise ForbiddenCommandError(msg)
+        if lowered == "-out":
+            msg = "Pass '-out=<filename>' as a single argument rather than separate '-out'."
+            raise ForbiddenCommandError(msg)
+        if lowered.startswith("-out="):
+            _validate_safe_basename(token.split("=", 1)[1], context="-out target")
+
+    if subcommand == "init":
+        if "-backend=false" not in tail:
+            msg = "Terraform 'init' invocations must explicitly pass '-backend=false'."
+            raise ForbiddenCommandError(msg)
+        if "-input=false" not in tail:
+            msg = "Terraform 'init' invocations must explicitly pass '-input=false'."
             raise ForbiddenCommandError(msg)
 
     if subcommand == "plan":
-        if not any(a == "-lock=false" for a in args[1:]):
+        if "-lock=false" not in tail:
             msg = "Terraform 'plan' invocations must explicitly pass '-lock=false'."
             raise ForbiddenCommandError(msg)
-        if not any(a == "-input=false" for a in args[1:]):
+        if "-input=false" not in tail:
             msg = "Terraform 'plan' invocations must explicitly pass '-input=false'."
             raise ForbiddenCommandError(msg)
 
     return tuple(args)
+
+
+async def _read_stream_bounded(
+    stream: asyncio.StreamReader | None,
+    max_bytes: int,
+) -> tuple[bytes, bool]:
+    """Read up to ``max_bytes`` from an async subprocess stream and discard excess without OOM."""
+    if stream is None:
+        return b"", False
+
+    chunks: list[bytes] = []
+    collected = 0
+    truncated = False
+
+    while True:
+        chunk = await stream.read(_READ_CHUNK_SIZE)
+        if not chunk:
+            break
+        if collected < max_bytes:
+            remaining = max_bytes - collected
+            if len(chunk) <= remaining:
+                chunks.append(chunk)
+                collected += len(chunk)
+            else:
+                chunks.append(chunk[:remaining])
+                collected = max_bytes
+                truncated = True
+        else:
+            truncated = True
+
+    return b"".join(chunks), truncated
 
 
 class TerraformRunner:
@@ -172,26 +287,14 @@ class TerraformRunner:
         timeout_seconds: float | None = None,
         allow_external_dir: bool = False,
     ) -> CommandResult:
-        """Execute an allowlisted read-only Terraform command asynchronously.
-
-        Args:
-            args: Terraform CLI subcommand and flags (excluding the binary name).
-            working_dir: Target directory; validated against ``settings.workspace_root``
-                unless ``allow_external_dir=True`` (reserved for isolated temp sandboxes).
-            timeout_seconds: Optional per-call timeout override.
-            allow_external_dir: Permit execution in an isolated temporary directory.
-
-        Returns:
-            Immutable ``CommandResult`` containing stdout, stderr, returncode, and duration.
-        """
+        """Execute an allowlisted read-only Terraform command asynchronously."""
         validated_args = _validate_command_args(args)
-        if allow_external_dir:
-            cwd = Path(working_dir).resolve()
-            if not cwd.is_dir():
-                msg = f"Sandbox directory does not exist: '{cwd}'."
-                raise TerraformRunnerError(msg)
-        else:
-            cwd = resolve_safe_path(working_dir, self._settings.workspace_root)
+        cwd = await asyncio.to_thread(
+            _resolve_cwd_sync,
+            working_dir,
+            self._settings.workspace_root,
+            allow_external_dir=allow_external_dir,
+        )
 
         effective_timeout = (
             timeout_seconds
@@ -199,6 +302,7 @@ class TerraformRunner:
             else self._settings.command_timeout_seconds
         )
         env = _build_sanitized_env()
+        max_bytes = self._settings.max_output_bytes
         started = time.monotonic()
 
         logger.info(
@@ -228,7 +332,11 @@ class TerraformRunner:
 
         try:
             async with asyncio.timeout(effective_timeout):
-                raw_stdout, raw_stderr = await process.communicate()
+                (raw_stdout, out_trunc), (raw_stderr, err_trunc), _ = await asyncio.gather(
+                    _read_stream_bounded(process.stdout, max_bytes),
+                    _read_stream_bounded(process.stderr, max_bytes),
+                    process.wait(),
+                )
         except TimeoutError as exc:
             with contextlib.suppress(ProcessLookupError):
                 process.kill()
@@ -246,16 +354,17 @@ class TerraformRunner:
             raise TerraformTimeoutError(msg) from exc
 
         duration = time.monotonic() - started
-        max_bytes = self._settings.max_output_bytes
-        stdout_text = raw_stdout[:max_bytes].decode("utf-8", errors="replace")
-        stderr_text = raw_stderr[:max_bytes].decode("utf-8", errors="replace")
+        stdout_text = raw_stdout.decode("utf-8", errors="replace")
+        stderr_text = raw_stderr.decode("utf-8", errors="replace")
         returncode = process.returncode if process.returncode is not None else -1
+        truncated = out_trunc or err_trunc
 
         logger.info(
             "terraform_exec_complete",
             subcommand=validated_args[0],
             returncode=returncode,
             duration_seconds=round(duration, 4),
+            truncated=truncated,
         )
 
         return CommandResult(
@@ -264,22 +373,27 @@ class TerraformRunner:
             stdout=stdout_text,
             stderr=stderr_text,
             duration_seconds=duration,
+            truncated=truncated,
         )
 
     async def plan_json(
         self,
         working_dir: str | Path,
         *,
-        plan_file: str = "tfguard.plan",
+        plan_file: str | None = None,
         allow_external_dir: bool = False,
     ) -> str:
         """Generate a read-only plan without state locking and return ``terraform show -json``."""
-        cwd = (
-            Path(working_dir).resolve()
-            if allow_external_dir
-            else resolve_safe_path(working_dir, self._settings.workspace_root)
+        cwd = await asyncio.to_thread(
+            _resolve_cwd_sync,
+            working_dir,
+            self._settings.workspace_root,
+            allow_external_dir=allow_external_dir,
         )
-        out_path = cwd / plan_file
+        safe_name = plan_file or f".tfguard-{uuid.uuid4().hex}.plan"
+        _validate_safe_basename(safe_name, context="plan_file")
+        out_path = cwd / safe_name
+
         try:
             plan_res = await self.run(
                 (
@@ -293,7 +407,6 @@ class TerraformRunner:
                 cwd,
                 allow_external_dir=allow_external_dir,
             )
-            # Exit code 0 = no changes, 2 = changes present, 1 = error
             if plan_res.returncode not in (0, 2):
                 msg = f"terraform plan failed with exit code {plan_res.returncode}."
                 raise TerraformExecutionError(
@@ -313,5 +426,4 @@ class TerraformRunner:
             return show_res.stdout
         finally:
             with contextlib.suppress(OSError):
-                if out_path.exists():
-                    out_path.unlink()
+                await asyncio.to_thread(out_path.unlink, missing_ok=True)

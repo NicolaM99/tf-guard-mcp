@@ -8,6 +8,7 @@ from tf_guard_mcp.core.parser import PlanParseError, extract_planned_resources
 from tf_guard_mcp.core.runner import (
     TerraformRunner,
     TerraformRunnerError,
+    read_bounded_file,
     resolve_safe_path,
 )
 from tf_guard_mcp.models.drift import Severity
@@ -37,8 +38,9 @@ async def audit_security(
 ) -> AuditReport:
     """Audit planned Terraform resources against deterministic security policies.
 
-    Evaluates IAM wildcard actions/resources, public ``0.0.0.0/0`` ingress rules,
-    public storage bucket exposure, encryption at rest, and database deletion protection.
+    Evaluates IAM wildcard actions/resources/principals (including GCP ``allUsers``),
+    public ``0.0.0.0/0`` ingress rules across AWS/GCP/Azure, public storage bucket
+    exposure, encryption at rest, and database deletion protection.
     """
     active_runner = runner or TerraformRunner()
     workspace_root = active_runner.settings.workspace_root
@@ -52,7 +54,10 @@ async def audit_security(
                 must_exist=True,
                 expect_dir=False,
             )
-            raw_json = resolved_plan.read_text(encoding="utf-8")
+            raw_json = await read_bounded_file(
+                resolved_plan,
+                active_runner.settings.max_output_bytes,
+            )
         else:
             raw_json = await active_runner.plan_json(resolved_dir)
 

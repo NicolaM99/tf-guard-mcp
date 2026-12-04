@@ -55,7 +55,7 @@ def create_server(
             "Deterministically inspect Terraform resource drift and planned changes "
             "(create, update, delete, replace) with sensitive values masked as "
             "[REDACTED_SENSITIVE]. Read-only: never runs apply/destroy and always passes "
-            "-lock=false. Optionally accepts a pre-generated plan_json_path."
+            "-lock=false -input=false. Optionally accepts a pre-generated plan_json_path."
         ),
         annotations=_READ_ONLY_ANNOTATIONS,
     )
@@ -76,9 +76,9 @@ def create_server(
         name="audit_security",
         description=(
             "Run deterministic static security & least-privilege checks on planned "
-            "Terraform resources: IAM wildcard actions/resources, 0.0.0.0/0 public "
-            "ingress, public storage buckets, missing encryption at rest, and missing "
-            "database deletion protection. Read-only."
+            "Terraform resources: IAM wildcard actions/resources/principals (including GCP "
+            "allUsers), 0.0.0.0/0 public ingress (AWS/GCP/Azure), public storage buckets, "
+            "missing encryption at rest, and missing database deletion protection. Read-only."
         ),
         annotations=_READ_ONLY_ANNOTATIONS,
     )
@@ -100,8 +100,8 @@ def create_server(
         description=(
             "Apply a proposed unified diff targeting .tf/.tf.json files inside an "
             "isolated temporary directory (never modifying the real workspace), then run "
-            "terraform init -backend=false and terraform validate -json (plus optional "
-            "read-only plan -lock=false when run_plan=true)."
+            "terraform init -backend=false -input=false and terraform validate -json "
+            "(plus optional read-only plan -lock=false -input=false when run_plan=true)."
         ),
         annotations=_READ_ONLY_ANNOTATIONS,
     )
@@ -132,6 +132,11 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    parser.add_argument(
         "--transport",
         choices=("stdio", "sse"),
         default=None,
@@ -152,19 +157,23 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def build_effective_settings(argv: list[str] | None = None) -> Settings:
+    """Parse CLI arguments and merge non-null overrides into ``Settings``."""
+    args = _build_arg_parser().parse_args(argv)
+    base = Settings()
+    overrides: dict[str, object] = {}
+    if args.workspace_root is not None:
+        overrides["workspace_root"] = Path(args.workspace_root).expanduser().resolve()
+    if args.log_level is not None:
+        overrides["log_level"] = args.log_level
+    if args.transport is not None:
+        overrides["transport"] = args.transport
+    return base.model_copy(update=overrides) if overrides else base
+
+
 def main(argv: list[str] | None = None) -> None:
     """CLI entrypoint for launching the tf-guard-mcp server."""
-    args = _build_arg_parser().parse_args(argv)
-    base_settings = Settings()
-
-    effective_settings = Settings(
-        workspace_root=args.workspace_root or base_settings.workspace_root,
-        terraform_binary=base_settings.terraform_binary,
-        command_timeout_seconds=base_settings.command_timeout_seconds,
-        max_output_bytes=base_settings.max_output_bytes,
-        log_level=args.log_level or base_settings.log_level,
-        transport=args.transport or base_settings.transport,
-    )
+    effective_settings = build_effective_settings(argv)
 
     configure_logging(effective_settings.log_level)
     logger.info(

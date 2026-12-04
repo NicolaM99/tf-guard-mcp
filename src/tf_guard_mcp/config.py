@@ -5,11 +5,14 @@ from __future__ import annotations
 import logging
 import sys
 from pathlib import Path
-from typing import Literal, TextIO, cast
+from typing import TYPE_CHECKING, Literal, TextIO, cast
 
 import structlog
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+if TYPE_CHECKING:
+    from structlog.typing import FilteringBoundLogger
 
 
 class Settings(BaseSettings):
@@ -41,7 +44,7 @@ class Settings(BaseSettings):
     max_output_bytes: int = Field(
         default=10 * 1024 * 1024,
         ge=1024,
-        description="Maximum bytes captured from a Terraform subprocess stream.",
+        description="Maximum bytes captured from a Terraform subprocess stream or plan JSON file.",
     )
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(
         default="INFO",
@@ -60,7 +63,9 @@ class Settings(BaseSettings):
 
 
 class _DynamicStderr:
-    """Proxy stream that always delegates to the current ``sys.stderr``."""
+    """Zero-allocation proxy stream that always delegates to the active ``sys.stderr``."""
+
+    __slots__ = ("__weakref__",)
 
     def write(self, data: str) -> int:
         return sys.stderr.write(data)
@@ -77,7 +82,7 @@ def configure_logging(log_level: str = "INFO") -> None:
     to ``sys.stderr``.
     """
     numeric_level = getattr(logging, log_level.upper(), logging.INFO)
-    stderr_stream = _DynamicStderr()
+    stderr_stream = cast("TextIO", _DynamicStderr())
 
     logging.basicConfig(
         format="%(message)s",
@@ -97,12 +102,12 @@ def configure_logging(log_level: str = "INFO") -> None:
         ],
         wrapper_class=structlog.make_filtering_bound_logger(numeric_level),
         context_class=dict,
-        logger_factory=structlog.PrintLoggerFactory(file=cast("TextIO", stderr_stream)),
+        logger_factory=structlog.PrintLoggerFactory(file=stderr_stream),
         cache_logger_on_first_use=False,
     )
 
 
-def get_logger(name: str) -> structlog.stdlib.BoundLogger:
-    """Return a bound structlog logger instance."""
-    logger: structlog.stdlib.BoundLogger = structlog.get_logger(name)
+def get_logger(name: str) -> FilteringBoundLogger:
+    """Return a typed structlog logger bound with its module name."""
+    logger: FilteringBoundLogger = structlog.get_logger(logger_name=name)
     return logger

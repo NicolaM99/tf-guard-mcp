@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from tf_guard_mcp.core.auditor import POLICY_RULES, audit_planned_resources
 from tf_guard_mcp.core.parser import (
+    KNOWN_AFTER_APPLY,
     PlannedResourceSnapshot,
     PlanParseError,
     extract_planned_resources,
@@ -13,6 +14,7 @@ from tf_guard_mcp.core.parser import (
 )
 from tf_guard_mcp.core.runner import (
     ALLOWED_SUBCOMMANDS,
+    FORBIDDEN_FLAGS,
     FORBIDDEN_SUBCOMMANDS,
     CommandResult,
     ForbiddenCommandError,
@@ -22,6 +24,7 @@ from tf_guard_mcp.core.runner import (
     TerraformRunner,
     TerraformRunnerError,
     TerraformTimeoutError,
+    read_bounded_file,
     resolve_safe_path,
 )
 from tf_guard_mcp.core.sandbox import (
@@ -33,7 +36,9 @@ from tf_guard_mcp.core.sandbox import (
 
 __all__ = [
     "ALLOWED_SUBCOMMANDS",
+    "FORBIDDEN_FLAGS",
     "FORBIDDEN_SUBCOMMANDS",
+    "KNOWN_AFTER_APPLY",
     "POLICY_RULES",
     "CommandResult",
     "ForbiddenCommandError",
@@ -52,6 +57,7 @@ __all__ = [
     "normalize_actions",
     "parse_drift_report",
     "parse_unified_diff",
+    "read_bounded_file",
     "redact_sensitive",
     "resolve_safe_path",
     "validate_patch_in_sandbox",
