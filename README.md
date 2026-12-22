@@ -93,7 +93,7 @@ uv run tf-guard-mcp --workspace-root /path/to/your/terraform/repo
 
 ## MCP Tools Reference
 
-All tools register MCP annotations `read_only_hint=True`, `destructive_hint=False`, `idempotent_hint=True`, and `open_world_hint=False`.
+All tools register MCP annotations `read_only_hint=True`, `destructive_hint=False`, `idempotent_hint=True`, and `open_world_hint=True` (live `plan` and `validate_patch` runs may interact with external cloud APIs or the Terraform Registry; offline `plan_json_path` runs do not invoke Terraform).
 
 ### 1. `scan_drift`
 
@@ -158,7 +158,7 @@ Settings can be configured via `TF_GUARD_` environment variables or CLI flags (`
 | `TF_GUARD_LOG_LEVEL` | `--log-level` | `INFO` | Log verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`) on `stderr`. |
 | `TF_GUARD_TERRAFORM_BINARY` | — | `terraform` | Terraform executable name or absolute binary path. |
 | `TF_GUARD_COMMAND_TIMEOUT_SECONDS` | — | `120.0` | Per-subprocess execution timeout in seconds (`1.0`–`600.0`). |
-| `TF_GUARD_MAX_OUTPUT_BYTES` | — | `10485760` (10 MiB) | Maximum captured bytes per subprocess stream (`64 KiB`–`100 MiB`). |
+| `TF_GUARD_MAX_OUTPUT_BYTES` | — | `10485760` (10 MiB) | Maximum captured bytes per subprocess stream (`1 KiB`–`100 MiB`). |
 
 ---
 
@@ -173,7 +173,7 @@ uv run mypy src
 uv run pytest --cov=tf_guard_mcp --cov-report=term-missing --cov-fail-under=85
 ```
 
-Verified local baseline: `ruff format`, `ruff check`, and strict `mypy` pass with zero errors; `pytest` passes `66` tests (`1` OS-symlink test skipped on unprivileged Windows) at **`86.60%` branch coverage**.
+Verified local baseline: `ruff format`, `ruff check`, and strict `mypy` pass with zero errors; `pytest` passes `88` tests (`1` OS-symlink test skipped on unprivileged Windows) at **`87.25%` branch coverage**.
 
 ---
 

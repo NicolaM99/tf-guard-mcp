@@ -29,6 +29,7 @@ async def test_mcp_server_registers_three_read_only_tools(tmp_path: Path) -> Non
         assert tool.annotations is not None
         assert tool.annotations.read_only_hint is True
         assert tool.annotations.destructive_hint is False
+        assert tool.annotations.open_world_hint is True
 
 
 async def test_mcp_call_tool_scan_drift_and_audit_security(
