@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shutil
 import tempfile
@@ -102,8 +103,14 @@ def _validate_patch_target(rel_path: str) -> Path:
         raise PatchApplicationError(msg)
 
     candidate = Path(rel_path)
-    if candidate.is_absolute() or bool(candidate.drive) or ".." in candidate.parts:
-        msg = f"Path traversal or drive prefix detected in patch target '{rel_path}'."
+    if (
+        candidate.is_absolute()
+        or bool(candidate.drive)
+        or ".." in candidate.parts
+        or ".terraform" in candidate.parts
+        or ".git" in candidate.parts
+    ):
+        msg = f"Path traversal or forbidden directory detected in patch target '{rel_path}'."
         raise PatchApplicationError(msg)
 
     lowered = rel_path.lower()
@@ -233,7 +240,11 @@ def apply_unified_diff(sandbox_dir: Path, unified_diff: str) -> tuple[str, ...]:
 
         rel_target = _validate_patch_target(patch.new_path)
         raw_target = sandbox_root / rel_target
-        if raw_target.is_symlink():
+        if raw_target.is_symlink() or any(
+            (sandbox_root / parent).is_symlink()
+            for parent in rel_target.parents
+            if parent != Path()
+        ):
             msg = f"Refusing to patch symlink target '{rel_target}'."
             raise PatchApplicationError(msg)
 
@@ -302,13 +313,20 @@ def apply_unified_diff(sandbox_dir: Path, unified_diff: str) -> tuple[str, ...]:
 def _copy_terraform_sources(source_dir: Path, dest_dir: Path) -> None:
     """Copy real Terraform source files into the sandbox, skipping symlinks and .terraform."""
     resolved_source = source_dir.resolve()
-    for item in resolved_source.rglob("*"):
-        if ".terraform" in item.parts or item.is_symlink():
-            continue
-        if item.is_file() and item.name.lower().endswith(COPYABLE_SUFFIXES):
-            rel = item.relative_to(resolved_source)
-            if any((resolved_source / p).is_symlink() for p in rel.parents if p != Path()):
+    for current_root, dirnames, filenames in os.walk(resolved_source, followlinks=False):
+        root_path = Path(current_root)
+        dirnames[:] = [
+            d
+            for d in dirnames
+            if d not in {".terraform", ".git"} and not (root_path / d).is_symlink()
+        ]
+        for filename in filenames:
+            if not filename.lower().endswith(COPYABLE_SUFFIXES):
                 continue
+            item = root_path / filename
+            if item.is_symlink() or not item.is_file():
+                continue
+            rel = item.relative_to(resolved_source)
             target = dest_dir / rel
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(item, target, follow_symlinks=False)
@@ -319,11 +337,20 @@ def _prepare_sandbox_sync(
     sandbox_dir: Path,
     unified_diff: str,
     state_src: Path | None,
+    *,
+    max_state_bytes: int,
 ) -> tuple[str, ...]:
     """Perform synchronous file copy and unified diff application off the event loop."""
     _copy_terraform_sources(source_dir, sandbox_dir)
     applied_files = apply_unified_diff(sandbox_dir, unified_diff)
     if state_src is not None:
+        state_size = state_src.stat().st_size
+        if state_size > max_state_bytes:
+            msg = (
+                f"State fixture '{state_src.name}' is {state_size} bytes, "
+                f"exceeding max_output_bytes ({max_state_bytes})."
+            )
+            raise PatchApplicationError(msg)
         shutil.copy2(state_src, sandbox_dir / "terraform.tfstate", follow_symlinks=False)
     return applied_files
 
@@ -397,8 +424,9 @@ async def validate_patch_in_sandbox(
                 sandbox_dir,
                 proposal.unified_diff,
                 state_src,
+                max_state_bytes=runner.settings.max_output_bytes,
             )
-        except PatchApplicationError as exc:
+        except (PatchApplicationError, OSError) as exc:
             return ValidationResult(
                 valid=False,
                 diagnostics=(
