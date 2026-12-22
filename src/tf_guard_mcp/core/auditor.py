@@ -199,12 +199,31 @@ def _audit_iam_resource(resource: PlannedResourceSnapshot) -> list[SecurityFindi
     rtype = resource.resource_type
     vals = resource.values
 
-    # GCP IAM bindings / members granting allUsers or allAuthenticatedUsers
-    if rtype.startswith("google_") and ("_iam_binding" in rtype or "_iam_member" in rtype):
+    # GCP IAM bindings / members / policies granting allUsers or allAuthenticatedUsers
+    if rtype.startswith("google_") and (
+        "_iam_binding" in rtype or "_iam_member" in rtype or "_iam_policy" in rtype
+    ):
         members = _as_str_list(vals.get("members")) + _as_str_list(vals.get("member"))
+        policy_data = vals.get("policy_data")
+        if isinstance(policy_data, str):
+            try:
+                parsed_gcp = json.loads(policy_data)
+            except json.JSONDecodeError:
+                parsed_gcp = None
+            if isinstance(parsed_gcp, dict):
+                bindings = parsed_gcp.get("bindings")
+                if isinstance(bindings, list):
+                    for binding in bindings:
+                        if isinstance(binding, dict):
+                            members.extend(_as_str_list(binding.get("members")))
         public_members = sorted(set(members) & GCP_PUBLIC_IAM_MEMBERS)
         if public_members:
-            attr_name = "members" if "members" in vals else "member"
+            if "policy_data" in vals:
+                attr_name = "policy_data"
+            elif "members" in vals:
+                attr_name = "members"
+            else:
+                attr_name = "member"
             findings.append(
                 SecurityFinding(
                     rule_id=RULE_IAM_PUBLIC_PRINCIPAL.rule_id,
@@ -225,6 +244,12 @@ def _audit_iam_resource(resource: PlannedResourceSnapshot) -> list[SecurityFindi
 
     policy_raw = vals.get("policy") or vals.get("assume_role_policy") or vals.get("json")
     statements = _parse_policy_statements(policy_raw)
+
+    inline_policies = vals.get("inline_policy")
+    if isinstance(inline_policies, list):
+        for inline in inline_policies:
+            if isinstance(inline, dict):
+                statements.extend(_parse_policy_statements(inline.get("policy")))
 
     if not statements:
         raw_blocks = vals.get("statement")
@@ -309,9 +334,14 @@ def _port_range_exposes_admin(from_port: JsonValue, to_port: JsonValue, protocol
     """Return True if a port range exposes all traffic or any sensitive admin/DB port."""
     if protocol.lower() in ("-1", "all", "*"):
         return True
-    if not isinstance(from_port, int) or not isinstance(to_port, int):
+    if (
+        isinstance(from_port, bool)
+        or isinstance(to_port, bool)
+        or not isinstance(from_port, int)
+        or not isinstance(to_port, int)
+    ):
         return False
-    if from_port <= 0 and to_port == 0:
+    if from_port <= 0 and to_port <= 0:
         return True
     low, high = min(from_port, to_port), max(from_port, to_port)
     return any(low <= port <= high for port in SENSITIVE_ADMIN_PORTS)
@@ -325,7 +355,7 @@ def _port_spec_exposes_admin(port_spec: str) -> bool:
     if "-" in cleaned:
         parts = cleaned.split("-", 1)
         if parts[0].isdigit() and parts[1].isdigit():
-            low, high = int(parts[0]), int(parts[1])
+            low, high = min(int(parts[0]), int(parts[1])), max(int(parts[0]), int(parts[1]))
             return any(low <= port <= high for port in SENSITIVE_ADMIN_PORTS)
         return False
     if cleaned.isdigit():
@@ -420,11 +450,16 @@ def _audit_network_resource(resource: PlannedResourceSnapshot) -> list[SecurityF
             )
 
     elif rtype == "google_compute_firewall":
+        if vals.get("disabled") is True:
+            return findings
         direction = str(vals.get("direction", "INGRESS")).upper()
         source_ranges = _as_str_list(vals.get("source_ranges"))
         public_hits = [c for c in source_ranges if c.lower() in PUBLIC_CIDRS]
-        if direction == "INGRESS" and public_hits:
-            allow_blocks = vals.get("allow")
+        allow_blocks = vals.get("allow")
+        deny_blocks = vals.get("deny")
+        has_allow = isinstance(allow_blocks, list) and bool(allow_blocks)
+        has_deny = isinstance(deny_blocks, list) and bool(deny_blocks)
+        if direction == "INGRESS" and public_hits and not (has_deny and not has_allow):
             exposes_admin = False
             if not isinstance(allow_blocks, list) or not allow_blocks:
                 exposes_admin = True
@@ -458,37 +493,62 @@ def _audit_network_resource(resource: PlannedResourceSnapshot) -> list[SecurityF
             )
 
     elif rtype == "azurerm_network_security_rule":
-        direction = str(vals.get("direction", "")).lower()
-        access = str(vals.get("access", "")).lower()
-        if direction == "inbound" and access == "allow":
-            sources = _as_str_list(vals.get("source_address_prefix")) + _as_str_list(
-                vals.get("source_address_prefixes")
-            )
-            public_hits = [s for s in sources if s.lower() in PUBLIC_CIDRS]
-            if public_hits:
-                ports = _as_str_list(vals.get("destination_port_range")) + _as_str_list(
-                    vals.get("destination_port_ranges")
-                )
-                proto = str(vals.get("protocol", "*"))
-                exposes_admin = (
-                    proto == "*" or not ports or any(_port_spec_exposes_admin(p) for p in ports)
-                )
-                rule = RULE_NET_PUBLIC_ADMIN_INGRESS if exposes_admin else RULE_NET_PUBLIC_INGRESS
-                findings.append(
-                    SecurityFinding(
-                        rule_id=rule.rule_id,
-                        title=rule.title,
-                        category=rule.category,
-                        severity=rule.severity,
-                        resource_address=resource.address,
-                        resource_type=rtype,
-                        attribute_path="source_address_prefix",
-                        evidence=f"Public Azure NSG inbound source {public_hits} on ports {ports}",
-                        remediation=rule.remediation,
+        findings.extend(_audit_azure_nsg_rule(resource, vals, attr_path="source_address_prefix"))
+
+    elif rtype == "azurerm_network_security_group":
+        security_rules = vals.get("security_rule")
+        if isinstance(security_rules, list):
+            for idx, rule_obj in enumerate(security_rules):
+                if isinstance(rule_obj, dict):
+                    findings.extend(
+                        _audit_azure_nsg_rule(
+                            resource,
+                            rule_obj,
+                            attr_path=f"security_rule[{idx}]",
+                        )
                     )
-                )
 
     return findings
+
+
+def _audit_azure_nsg_rule(
+    resource: PlannedResourceSnapshot,
+    rule_vals: dict[str, JsonValue],
+    *,
+    attr_path: str,
+) -> list[SecurityFinding]:
+    """Audit a standalone or inline Azure NSG rule for public inbound exposure."""
+    direction = str(rule_vals.get("direction", "")).lower()
+    access = str(rule_vals.get("access", "")).lower()
+    if direction != "inbound" or access != "allow":
+        return []
+
+    sources = _as_str_list(rule_vals.get("source_address_prefix")) + _as_str_list(
+        rule_vals.get("source_address_prefixes")
+    )
+    public_hits = [s for s in sources if s.lower() in PUBLIC_CIDRS]
+    if not public_hits:
+        return []
+
+    ports = _as_str_list(rule_vals.get("destination_port_range")) + _as_str_list(
+        rule_vals.get("destination_port_ranges")
+    )
+    proto = str(rule_vals.get("protocol", "*"))
+    exposes_admin = proto == "*" or not ports or any(_port_spec_exposes_admin(p) for p in ports)
+    rule = RULE_NET_PUBLIC_ADMIN_INGRESS if exposes_admin else RULE_NET_PUBLIC_INGRESS
+    return [
+        SecurityFinding(
+            rule_id=rule.rule_id,
+            title=rule.title,
+            category=rule.category,
+            severity=rule.severity,
+            resource_address=resource.address,
+            resource_type=resource.resource_type,
+            attribute_path=attr_path,
+            evidence=f"Public Azure NSG inbound source {public_hits} on ports {ports}",
+            remediation=rule.remediation,
+        )
+    ]
 
 
 def _audit_storage_and_encryption(
@@ -563,20 +623,35 @@ def _audit_storage_and_encryption(
                 )
             )
 
-    if rtype == "azurerm_storage_account" and vals.get("allow_blob_public_access") is True:
-        findings.append(
-            SecurityFinding(
-                rule_id=RULE_STG_PUBLIC_BUCKET.rule_id,
-                title=RULE_STG_PUBLIC_BUCKET.title,
-                category=RULE_STG_PUBLIC_BUCKET.category,
-                severity=RULE_STG_PUBLIC_BUCKET.severity,
-                resource_address=resource.address,
-                resource_type=rtype,
-                attribute_path="allow_blob_public_access",
-                evidence="allow_blob_public_access is set to true",
-                remediation=RULE_STG_PUBLIC_BUCKET.remediation,
+    if rtype == "azurerm_storage_account":
+        if vals.get("allow_blob_public_access") is True:
+            findings.append(
+                SecurityFinding(
+                    rule_id=RULE_STG_PUBLIC_BUCKET.rule_id,
+                    title=RULE_STG_PUBLIC_BUCKET.title,
+                    category=RULE_STG_PUBLIC_BUCKET.category,
+                    severity=RULE_STG_PUBLIC_BUCKET.severity,
+                    resource_address=resource.address,
+                    resource_type=rtype,
+                    attribute_path="allow_blob_public_access",
+                    evidence="allow_blob_public_access is set to true",
+                    remediation=RULE_STG_PUBLIC_BUCKET.remediation,
+                )
             )
-        )
+        if vals.get("allow_nested_items_to_be_public") is True:
+            findings.append(
+                SecurityFinding(
+                    rule_id=RULE_STG_PUBLIC_BUCKET.rule_id,
+                    title=RULE_STG_PUBLIC_BUCKET.title,
+                    category=RULE_STG_PUBLIC_BUCKET.category,
+                    severity=RULE_STG_PUBLIC_BUCKET.severity,
+                    resource_address=resource.address,
+                    resource_type=rtype,
+                    attribute_path="allow_nested_items_to_be_public",
+                    evidence="allow_nested_items_to_be_public is set to true",
+                    remediation=RULE_STG_PUBLIC_BUCKET.remediation,
+                )
+            )
 
     if rtype == "aws_ebs_volume" and vals.get("encrypted") is not True:
         findings.append(

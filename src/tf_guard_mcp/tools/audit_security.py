@@ -70,7 +70,7 @@ async def audit_security(
     except (TerraformRunnerError, PlanParseError, OSError) as exc:
         logger.warning("audit_security_failed", working_dir=working_dir, error=str(exc))
         return AuditReport(
-            working_dir=working_dir,
+            working_dir=working_dir or ".",
             summary=_empty_audit_summary(),
             rules_evaluated=POLICY_RULES,
             error=str(exc),

@@ -44,6 +44,7 @@ class Settings(BaseSettings):
     max_output_bytes: int = Field(
         default=10 * 1024 * 1024,
         ge=1024,
+        le=100 * 1024 * 1024,
         description="Maximum bytes captured from a Terraform subprocess stream or plan JSON file.",
     )
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = Field(

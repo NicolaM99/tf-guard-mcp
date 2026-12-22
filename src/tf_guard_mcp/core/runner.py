@@ -5,10 +5,14 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import shutil
+import signal
+import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -46,10 +50,15 @@ FORBIDDEN_FLAGS: frozenset[str] = frozenset(
         "-force-copy",
         "-reconfigure",
         "-upgrade",
+        "-state-out",
+        "-backup",
+        "-from-module",
+        "-backend-config",
     }
 )
 
 _READ_CHUNK_SIZE = 65_536
+_POST_KILL_WAIT_SECONDS = 2.0
 
 
 class TerraformRunnerError(Exception):
@@ -129,6 +138,10 @@ def resolve_safe_path(
         msg = f"Target path is not a directory: '{candidate}'."
         raise TerraformRunnerError(msg)
 
+    if must_exist and not expect_dir and not candidate.is_file():
+        msg = f"Target path is not a file: '{candidate}'."
+        raise TerraformRunnerError(msg)
+
     return candidate
 
 
@@ -156,7 +169,12 @@ async def read_bounded_file(path: Path, max_bytes: int) -> str:
         if size > max_bytes:
             msg = f"File '{path.name}' is {size} bytes, exceeding max_output_bytes ({max_bytes})."
             raise TerraformRunnerError(msg)
-        return path.read_text(encoding="utf-8")
+        with path.open("rb") as handle:
+            raw = handle.read(max_bytes + 1)
+        if len(raw) > max_bytes:
+            msg = f"File '{path.name}' exceeded max_output_bytes ({max_bytes}) while reading."
+            raise TerraformRunnerError(msg)
+        return raw.decode("utf-8")
 
     return await asyncio.to_thread(_read_sync)
 
@@ -190,11 +208,24 @@ def _validate_safe_basename(filename: str, *, context: str) -> None:
         raise ForbiddenCommandError(msg)
 
 
+def _normalize_flag(token: str) -> str:
+    """Normalize Terraform single/double-dash flags (Go flag accepts both '-' and '--')."""
+    stripped = token.strip().lower()
+    if stripped.startswith("--"):
+        return stripped[1:]
+    return stripped
+
+
 def _validate_command_args(args: Sequence[str]) -> tuple[str, ...]:
     """Validate that Terraform arguments strictly adhere to the read-only policy."""
     if not args:
         msg = "Terraform command arguments cannot be empty."
         raise ForbiddenCommandError(msg)
+
+    for token in args:
+        if "\x00" in token:
+            msg = "Null byte detected in Terraform command arguments."
+            raise ForbiddenCommandError(msg)
 
     subcommand = args[0].strip().lower()
     if subcommand in FORBIDDEN_SUBCOMMANDS or subcommand not in ALLOWED_SUBCOMMANDS:
@@ -205,32 +236,49 @@ def _validate_command_args(args: Sequence[str]) -> tuple[str, ...]:
         raise ForbiddenCommandError(msg)
 
     tail = tuple(args[1:])
+    normalized_tail: list[str] = []
     for token in tail:
-        lowered = token.strip().lower()
-        if lowered in FORBIDDEN_FLAGS or any(
-            lowered.startswith(f"{flag}=") for flag in FORBIDDEN_FLAGS
+        normalized = _normalize_flag(token)
+        normalized_tail.append(normalized)
+        if normalized in FORBIDDEN_FLAGS or any(
+            normalized.startswith(f"{flag}=") for flag in FORBIDDEN_FLAGS
         ):
             msg = f"Mutating flag '{token}' is strictly forbidden."
             raise ForbiddenCommandError(msg)
-        if lowered == "-out":
+        if normalized == "-lock" or (
+            normalized.startswith("-lock=") and normalized != "-lock=false"
+        ):
+            msg = f"Flag '{token}' is forbidden: state locking must remain disabled (-lock=false)."
+            raise ForbiddenCommandError(msg)
+        if normalized == "-input" or (
+            normalized.startswith("-input=") and normalized != "-input=false"
+        ):
+            msg = f"Flag '{token}' is forbidden: interactive prompts must remain disabled."
+            raise ForbiddenCommandError(msg)
+        if normalized == "-backend" or (
+            normalized.startswith("-backend=") and normalized != "-backend=false"
+        ):
+            msg = f"Flag '{token}' is forbidden: remote backend initialization is disabled."
+            raise ForbiddenCommandError(msg)
+        if normalized == "-out":
             msg = "Pass '-out=<filename>' as a single argument rather than separate '-out'."
             raise ForbiddenCommandError(msg)
-        if lowered.startswith("-out="):
+        if normalized.startswith("-out="):
             _validate_safe_basename(token.split("=", 1)[1], context="-out target")
 
     if subcommand == "init":
-        if "-backend=false" not in tail:
+        if "-backend=false" not in normalized_tail:
             msg = "Terraform 'init' invocations must explicitly pass '-backend=false'."
             raise ForbiddenCommandError(msg)
-        if "-input=false" not in tail:
+        if "-input=false" not in normalized_tail:
             msg = "Terraform 'init' invocations must explicitly pass '-input=false'."
             raise ForbiddenCommandError(msg)
 
     if subcommand == "plan":
-        if "-lock=false" not in tail:
+        if "-lock=false" not in normalized_tail:
             msg = "Terraform 'plan' invocations must explicitly pass '-lock=false'."
             raise ForbiddenCommandError(msg)
-        if "-input=false" not in tail:
+        if "-input=false" not in normalized_tail:
             msg = "Terraform 'plan' invocations must explicitly pass '-input=false'."
             raise ForbiddenCommandError(msg)
 
@@ -266,6 +314,44 @@ async def _read_stream_bounded(
             truncated = True
 
     return b"".join(chunks), truncated
+
+
+async def _terminate_process_tree(process: asyncio.subprocess.Process) -> None:
+    """Forcefully terminate a subprocess and any child provider processes."""
+    pid: int | None = getattr(process, "pid", None)
+    if pid is not None:
+        if sys.platform == "win32":
+            taskkill = shutil.which("taskkill")
+            if taskkill:
+                with contextlib.suppress(OSError, TimeoutError):
+                    killer = await asyncio.create_subprocess_exec(
+                        taskkill,
+                        "/F",
+                        "/T",
+                        "/PID",
+                        str(pid),
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    async with asyncio.timeout(_POST_KILL_WAIT_SECONDS):
+                        await killer.wait()
+        else:
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(pid, signal.SIGKILL)
+
+    with contextlib.suppress(ProcessLookupError, OSError):
+        process.kill()
+
+    with contextlib.suppress(ProcessLookupError, TimeoutError, OSError):
+        async with asyncio.timeout(_POST_KILL_WAIT_SECONDS):
+            await process.wait()
+
+
+def _subprocess_group_kwargs() -> dict[str, Any]:
+    """Return platform-appropriate kwargs to isolate subprocesses into their own process group."""
+    if sys.platform == "win32":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
 
 
 class TerraformRunner:
@@ -321,6 +407,7 @@ class TerraformRunner:
                 env=env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                **_subprocess_group_kwargs(),
             )
         except FileNotFoundError as exc:
             msg = (
@@ -338,10 +425,7 @@ class TerraformRunner:
                     process.wait(),
                 )
         except TimeoutError as exc:
-            with contextlib.suppress(ProcessLookupError):
-                process.kill()
-            with contextlib.suppress(ProcessLookupError):
-                await process.wait()
+            await _terminate_process_tree(process)
             msg = (
                 f"Terraform '{validated_args[0]}' timed out after {effective_timeout:.1f}s "
                 f"in '{cwd}'."
@@ -352,6 +436,9 @@ class TerraformRunner:
                 timeout_seconds=effective_timeout,
             )
             raise TerraformTimeoutError(msg) from exc
+        except asyncio.CancelledError:
+            await _terminate_process_tree(process)
+            raise
 
         duration = time.monotonic() - started
         stdout_text = raw_stdout.decode("utf-8", errors="replace")
@@ -423,6 +510,12 @@ class TerraformRunner:
                 raise TerraformExecutionError(
                     msg, returncode=show_res.returncode, stderr=show_res.stderr
                 )
+            if show_res.truncated:
+                msg = (
+                    "terraform show -json output exceeded max_output_bytes "
+                    f"({self._settings.max_output_bytes}) and was truncated."
+                )
+                raise TerraformRunnerError(msg)
             return show_res.stdout
         finally:
             with contextlib.suppress(OSError):

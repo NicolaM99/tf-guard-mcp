@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from tf_guard_mcp.models.drift import (
     REDACTED_SENSITIVE,
@@ -76,6 +76,11 @@ class _RawChange(BaseModel):
     before_sensitive: JsonValue = None
     after_sensitive: JsonValue = None
 
+    @field_validator("actions", mode="before")
+    @classmethod
+    def _coerce_null_actions(cls, value: object) -> object:
+        return [] if value is None else value
+
 
 class _RawResourceChange(BaseModel):
     """Strict schema for a Terraform resource_changes[] entry."""
@@ -102,6 +107,11 @@ class _RawPlannedResource(BaseModel):
     values: dict[str, JsonValue] = Field(default_factory=dict)
     sensitive_values: JsonValue = None
 
+    @field_validator("values", mode="before")
+    @classmethod
+    def _coerce_null_values(cls, value: object) -> object:
+        return {} if value is None else value
+
 
 class _RawModule(BaseModel):
     """Recursive schema for Terraform root_module / child_modules."""
@@ -111,6 +121,11 @@ class _RawModule(BaseModel):
     address: str = ""
     resources: list[_RawPlannedResource] = Field(default_factory=list)
     child_modules: list[_RawModule] = Field(default_factory=list)
+
+    @field_validator("resources", "child_modules", mode="before")
+    @classmethod
+    def _coerce_null_lists(cls, value: object) -> object:
+        return [] if value is None else value
 
 
 class _RawValuesContainer(BaseModel):
@@ -131,6 +146,16 @@ class _RawPlanDocument(BaseModel):
     resource_changes: list[_RawResourceChange] = Field(default_factory=list)
     planned_values: _RawValuesContainer | None = None
     values: _RawValuesContainer | None = None
+
+    @field_validator("format_version", "terraform_version", mode="before")
+    @classmethod
+    def _coerce_null_str(cls, value: object) -> object:
+        return "" if value is None else value
+
+    @field_validator("resource_changes", mode="before")
+    @classmethod
+    def _coerce_null_changes(cls, value: object) -> object:
+        return [] if value is None else value
 
 
 class PlannedResourceSnapshot(BaseModel):
@@ -188,7 +213,8 @@ def redact_sensitive(
         any_redacted = False
         for idx, item in enumerate(value):
             sub_mask = mask_list[idx] if idx < len(mask_list) else None
-            clean_item, redacted = redact_sensitive(item, sub_mask)
+            item_hint = "" if isinstance(item, dict) else key_hint
+            clean_item, redacted = redact_sensitive(item, sub_mask, key_hint=item_hint)
             sanitized_list.append(clean_item)
             any_redacted = any_redacted or redacted
         return sanitized_list, any_redacted
@@ -281,9 +307,9 @@ def _diff_dicts(
             clean_a, red_a = redact_sensitive(raw_a, sens_a, key_hint=key)
 
         attr_sensitive = red_b or red_a
-        has_sensitive = has_sensitive or attr_sensitive
 
         if raw_b != raw_a:
+            has_sensitive = has_sensitive or attr_sensitive
             diffs.append(
                 AttributeDiff(
                     path=path,
@@ -430,7 +456,8 @@ def extract_planned_resources(raw_json: str) -> tuple[PlannedResourceSnapshot, .
     doc = _parse_document(raw_json)
     by_address: dict[str, PlannedResourceSnapshot] = {}
 
-    primary_container = doc.planned_values if doc.planned_values is not None else doc.values
+    has_planned_values = doc.planned_values is not None
+    primary_container = doc.planned_values if has_planned_values else doc.values
     if primary_container is not None and primary_container.root_module is not None:
         for snap in _collect_module_resources(primary_container.root_module):
             by_address[snap.address] = snap
@@ -440,7 +467,9 @@ def extract_planned_resources(raw_json: str) -> tuple[PlannedResourceSnapshot, .
         if action == ChangeAction.DELETE:
             by_address.pop(item.address, None)
             continue
-        if item.change.after is not None and item.address not in by_address:
+        if item.change.after is not None and (
+            not has_planned_values or item.address not in by_address
+        ):
             clean_after, _ = redact_sensitive(item.change.after, item.change.after_sensitive)
             sanitized_map = clean_after if isinstance(clean_after, dict) else {}
             by_address[item.address] = PlannedResourceSnapshot(
