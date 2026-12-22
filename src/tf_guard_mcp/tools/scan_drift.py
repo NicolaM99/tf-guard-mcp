@@ -69,7 +69,7 @@ async def scan_drift(
     except (TerraformRunnerError, PlanParseError, OSError) as exc:
         logger.warning("scan_drift_failed", working_dir=working_dir, error=str(exc))
         return DriftReport(
-            working_dir=working_dir,
+            working_dir=working_dir or ".",
             summary=_empty_summary(),
             error=str(exc),
         )
