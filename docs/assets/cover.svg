@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="500" viewBox="0 0 1600 500" role="img" aria-labelledby="svg-title svg-desc">
+  <title id="svg-title">TF Guard MCP — Read-only Terraform drift, policy &amp; patch validation</title>
+  <desc id="svg-desc">Cover banner for TF Guard MCP showing a security verification shield.</desc>
+  <defs>
+    <pattern id="grid" width="48" height="48" patternUnits="userSpaceOnUse">
+      <path d="M48 0H0V48" fill="none" stroke="#1e293b" stroke-width="1"/>
+    </pattern>
+  </defs>
+  <rect width="100%" height="100%" fill="#0b1120"/>
+  <rect width="100%" height="100%" fill="url(#grid)"/>
+  <g font-family="'Segoe UI', Inter, -apple-system, BlinkMacSystemFont, 'DejaVu Sans', sans-serif">
+    <rect x="64" y="105" width="5" height="24" fill="#fbbf24"/>
+    <text x="82" y="124" font-size="18" font-weight="600" letter-spacing="3" fill="#fbbf24">AGENTIC AI · CLOUD SECURITY</text>
+    <text x="64" y="230" font-size="64" font-weight="bold" fill="#f1f5f9">TF Guard MCP</text>
+    <text x="64" y="290" font-size="23" fill="#cbd5e1">Read-only Terraform drift, policy &amp; patch validation</text>
+    <text x="64" y="452" font-size="16" font-weight="500" letter-spacing="2" fill="#94a3b8">NICOLA MASTROMARINO</text>
+  </g>
+  <g transform="translate(1220,135)">
+      <g fill="none" stroke="#fbbf24" stroke-width="3" stroke-linejoin="round" stroke-linecap="round">
+        <path d="M160 10L270 55V125Q270 190 160 235Q50 190 50 125V55Z" fill="#111827"/>
+        <path d="M110 120L145 155L215 85" stroke-width="6"/>
+      </g>
+    </g>
+</svg>
